@@ -16,7 +16,19 @@ from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus
 
 
 # ---------------------------------
-# Load credentials
+# SETTINGS
+# ---------------------------------
+
+STOCKS = ["AAPL", "MSFT", "NVDA"]
+
+BUY_THRESHOLD = 0.0001
+SELL_THRESHOLD = -0.0001
+
+ORDER_QUANTITY = 1
+
+
+# ---------------------------------
+# LOAD CREDENTIALS
 # ---------------------------------
 
 load_dotenv()
@@ -25,11 +37,11 @@ API_KEY = os.getenv("APCA_API_KEY")
 API_SECRET = os.getenv("APCA_API_SECRET")
 
 if not API_KEY or not API_SECRET:
-    raise ValueError("Alpaca credentials not found in .env")
+    raise ValueError("Alpaca credentials were not found.")
 
 
 # ---------------------------------
-# Connect to PAPER account
+# CONNECT TO PAPER ACCOUNT
 # ---------------------------------
 
 trading_client = TradingClient(
@@ -38,14 +50,19 @@ trading_client = TradingClient(
     paper=True
 )
 
+data_client = StockHistoricalDataClient(
+    API_KEY,
+    API_SECRET
+)
+
 account = trading_client.get_account()
 
 print("Connected to Alpaca PAPER account.")
-print(f"Account status: {account.status}")
+print("Account status:", account.status)
 
 
 # ---------------------------------
-# Load LightGBM model
+# LOAD LIGHTGBM MODEL
 # ---------------------------------
 
 model = lgb.Booster(
@@ -56,219 +73,226 @@ print("LightGBM model loaded.")
 
 
 # ---------------------------------
-# Get market data
+# LOGGING FUNCTION
 # ---------------------------------
 
-data_client = StockHistoricalDataClient(
-    API_KEY,
-    API_SECRET
-)
+def save_log(filename, row):
 
-symbol = "AAPL"
+    new_row = pd.DataFrame([row])
 
-end = datetime.now(timezone.utc)
-start = end - timedelta(hours=2)
-
-request = StockBarsRequest(
-    symbol_or_symbols=symbol,
-    timeframe=TimeFrame(5, TimeFrameUnit.Minute),
-    start=start,
-    end=end,
-    feed="iex"
-)
-
-bars = data_client.get_stock_bars(request)
-df = bars.df.reset_index()
-
-if df.empty:
-    raise ValueError("No market data was returned.")
-
-
-# ---------------------------------
-# Prepare model features
-# ---------------------------------
-
-df["price_range"] = df["high"] - df["low"]
-df["recent_return"] = df["close"].pct_change()
-df = df.dropna()
-
-if df.empty:
-    raise ValueError("Not enough data to calculate features.")
-
-latest = df.iloc[-1]
-
-features = pd.DataFrame([{
-    "close": latest["close"],
-    "volume": latest["volume"],
-    "price_range": latest["price_range"],
-    "recent_return": latest["recent_return"]
-}])
-
-
-# ---------------------------------
-# Make prediction
-# ---------------------------------
-
-prediction = model.predict(features)[0]
-
-if prediction > 0.002:
-    decision = "BUY"
-elif prediction < -0.002:
-    decision = "SELL"
-else:
-    decision = "HOLD"
-
-
-timestamp = datetime.now(timezone.utc).isoformat()
-
-print()
-print("======================================")
-print("PAPER TRADING MODEL")
-print("======================================")
-
-print(f"Time: {timestamp}")
-print(f"Symbol: {symbol}")
-print(f"Price: ${latest['close']:.2f}")
-print(f"Predicted return: {prediction:.6f}")
-print(f"Decision: {decision}")
-
-
-# ---------------------------------
-# Check existing position
-# ---------------------------------
-
-positions = trading_client.get_all_positions()
-
-position = next(
-    (p for p in positions if p.symbol == symbol),
-    None
-)
-
-# Check for pending orders
-open_orders = trading_client.get_orders(
-    filter=GetOrdersRequest(
-        status=QueryOrderStatus.OPEN,
-        symbols=[symbol]
-    )
-)
-
-order_status = "NO ORDER"
-order_id = ""
-order_qty = 0
-
-
-# ---------------------------------
-# Submit PAPER order if eligible
-# ---------------------------------
-
-if open_orders:
-    order_status = "SKIPPED: Existing order is pending"
-    print("\nNo order submitted: an AAPL order is already pending.")
-
-elif decision == "BUY":
-
-    if position is not None:
-        order_status = "SKIPPED: Already own AAPL"
-        print("\nNo order submitted: AAPL is already in the account.")
-
+    if os.path.exists(filename):
+        new_row.to_csv(
+            filename,
+            mode="a",
+            header=False,
+            index=False
+        )
     else:
-        order = trading_client.submit_order(
-            order_data=MarketOrderRequest(
-                symbol=symbol,
-                qty=1,
-                side=OrderSide.BUY,
-                time_in_force=TimeInForce.DAY
-            )
+        new_row.to_csv(
+            filename,
+            index=False
         )
 
-        order_status = str(order.status)
-        order_id = str(order.id)
-        order_qty = 1
 
-        print("\nPAPER BUY order submitted.")
-        print(f"Order ID: {order_id}")
-        print(f"Status: {order_status}")
+# ---------------------------------
+# PROCESS EACH STOCK
+# ---------------------------------
 
+for symbol in STOCKS:
 
-elif decision == "SELL":
+    print("\n======================================")
+    print("PAPER TRADING:", symbol)
+    print("======================================")
 
-    if position is None:
-        order_status = "SKIPPED: No shares owned"
-        print("\nNo order submitted: no AAPL shares are owned.")
+    timestamp = datetime.now(timezone.utc).isoformat()
 
-    else:
-        quantity = min(1.0, float(position.qty))
+    try:
 
-        order = trading_client.submit_order(
-            order_data=MarketOrderRequest(
-                symbol=symbol,
-                qty=quantity,
-                side=OrderSide.SELL,
-                time_in_force=TimeInForce.DAY
-            )
+        # Get recent 5-minute market data
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(hours=2)
+
+        request = StockBarsRequest(
+            symbol_or_symbols=symbol,
+            timeframe=TimeFrame(
+                5,
+                TimeFrameUnit.Minute
+            ),
+            start=start,
+            end=end,
+            feed="iex"
         )
 
-        order_status = str(order.status)
-        order_id = str(order.id)
-        order_qty = quantity
+        bars = data_client.get_stock_bars(request)
+        df = bars.df.reset_index()
 
-        print("\nPAPER SELL order submitted.")
-        print(f"Order ID: {order_id}")
-        print(f"Status: {order_status}")
+        if "symbol" in df.columns:
+            df = df[df["symbol"] == symbol]
 
+        if len(df) < 2:
+            print("Not enough market data. Skipping.")
+            continue
 
-else:
-    print("\nHOLD decision: no order submitted.")
+        # Prepare model features
+        df["price_range"] = df["high"] - df["low"]
+        df["recent_return"] = df["close"].pct_change()
+        df = df.dropna()
+
+        if df.empty:
+            print("No usable data. Skipping.")
+            continue
+
+        latest = df.iloc[-1]
+
+        features = pd.DataFrame([{
+            "close": latest["close"],
+            "volume": latest["volume"],
+            "price_range": latest["price_range"],
+            "recent_return": latest["recent_return"]
+        }])
+
+        # Make prediction
+        prediction = float(model.predict(features)[0])
+
+        # Make decision
+        if prediction > BUY_THRESHOLD:
+            decision = "BUY"
+
+        elif prediction < SELL_THRESHOLD:
+            decision = "SELL"
+
+        else:
+            decision = "HOLD"
+
+        print("Price: ${:.2f}".format(latest["close"]))
+        print("Predicted return: {:.6f}".format(prediction))
+        print("Decision:", decision)
+
+        # Save prediction
+        save_log("paper_trading_log.csv", {
+            "timestamp": timestamp,
+            "symbol": symbol,
+            "price": latest["close"],
+            "prediction": prediction,
+            "decision": decision
+        })
+
+        # Check existing positions
+        positions = trading_client.get_all_positions()
+
+        position = next(
+            (p for p in positions if p.symbol == symbol),
+            None
+        )
+
+        # Check pending orders
+        order_request = GetOrdersRequest(
+            status=QueryOrderStatus.OPEN,
+            symbols=[symbol]
+        )
+
+        open_orders = trading_client.get_orders(
+            filter=order_request
+        )
+
+        order_status = "NO ORDER"
+        order_id = ""
+        quantity = 0
+
+        # ---------------------------------
+        # BUY
+        # ---------------------------------
+
+        if decision == "BUY":
+
+            if open_orders:
+                order_status = "SKIPPED_OPEN_ORDER"
+                print("Skipped: an order is already pending.")
+
+            elif position is not None:
+                order_status = "SKIPPED_POSITION_EXISTS"
+                print("Skipped: position already exists.")
+
+            else:
+                order = trading_client.submit_order(
+                    order_data=MarketOrderRequest(
+                        symbol=symbol,
+                        qty=ORDER_QUANTITY,
+                        side=OrderSide.BUY,
+                        time_in_force=TimeInForce.DAY
+                    )
+                )
+
+                order_status = str(order.status)
+                order_id = str(order.id)
+                quantity = ORDER_QUANTITY
+
+                print("PAPER BUY order submitted.")
+                print("Order ID:", order_id)
+                print("Status:", order_status)
+
+        # ---------------------------------
+        # SELL
+        # ---------------------------------
+
+        elif decision == "SELL":
+
+            if open_orders:
+                order_status = "SKIPPED_OPEN_ORDER"
+                print("Skipped: an order is already pending.")
+
+            elif position is None:
+                order_status = "SKIPPED_NO_POSITION"
+                print("Skipped: no shares available to sell.")
+
+            else:
+                sell_quantity = min(
+                    ORDER_QUANTITY,
+                    float(position.qty)
+                )
+
+                order = trading_client.submit_order(
+                    order_data=MarketOrderRequest(
+                        symbol=symbol,
+                        qty=sell_quantity,
+                        side=OrderSide.SELL,
+                        time_in_force=TimeInForce.DAY
+                    )
+                )
+
+                order_status = str(order.status)
+                order_id = str(order.id)
+                quantity = sell_quantity
+
+                print("PAPER SELL order submitted.")
+                print("Order ID:", order_id)
+                print("Status:", order_status)
+
+        else:
+            print("HOLD decision: no order submitted.")
+
+        # Save order result
+        save_log("paper_orders.csv", {
+            "timestamp": timestamp,
+            "symbol": symbol,
+            "decision": decision,
+            "order_status": order_status,
+            "order_id": order_id,
+            "quantity": quantity
+        })
+
+    except Exception as error:
+        print("Error processing", symbol, ":", error)
 
 
 # ---------------------------------
-# Save decision history
+# FINISHED
 # ---------------------------------
 
-decision_row = pd.DataFrame([{
-    "timestamp": timestamp,
-    "symbol": symbol,
-    "price": latest["close"],
-    "prediction": prediction,
-    "decision": decision
-}])
-
-decision_file = "paper_trading_log.csv"
-
-decision_row.to_csv(
-    decision_file,
-    mode="a",
-    header=not os.path.exists(decision_file),
-    index=False
-)
-
-
-# ---------------------------------
-# Save order history
-# ---------------------------------
-
-order_row = pd.DataFrame([{
-    "timestamp": timestamp,
-    "symbol": symbol,
-    "decision": decision,
-    "order_status": order_status,
-    "order_id": order_id,
-    "quantity": order_qty
-}])
-
-order_file = "paper_orders.csv"
-
-order_row.to_csv(
-    order_file,
-    mode="a",
-    header=not os.path.exists(order_file),
-    index=False
-)
-
-print()
+print("\n======================================")
+print("PAPER TRADING COMPLETE")
 print("======================================")
-print("PAPER TRADING SUMMARY")
-print("======================================")
-print(f"Decision log: {decision_file}")
-print(f"Order log: {order_file}")
+print("Stocks evaluated:", ", ".join(STOCKS))
+print("Decision log: paper_trading_log.csv")
+print("Order log: paper_orders.csv")
 print("Paper account only. No real-money orders.")

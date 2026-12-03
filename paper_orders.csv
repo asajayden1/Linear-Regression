@@ -1,2 +1,3 @@
 timestamp,symbol,decision,order_status,order_id,quantity
 2026-12-03T20:43:05.461579+00:00,AAPL,HOLD,NO ORDER,,0
+2026-12-03T20:58:20.609979+00:00,AAPL,BUY,OrderStatus.PENDING_NEW,a4616e91-34a0-4534-983e-8ee8dfcb59bd,1
