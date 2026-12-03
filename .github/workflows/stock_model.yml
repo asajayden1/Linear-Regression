@@ -31,3 +31,9 @@ jobs:
 
       - name: Run LightGBM model
         run: python lightgbm_model.py
+
+      - name: Run paper trader
+        env:
+          APCA_API_KEY: ${{ secrets.APCA_API_KEY }}
+          APCA_API_SECRET: ${{ secrets.APCA_API_SECRET }}
+        run: python paper_trader.py
